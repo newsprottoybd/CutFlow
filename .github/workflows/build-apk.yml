@@ -1,0 +1,103 @@
+name: Build APK
+
+# Push / PR / manual — যেকোনো ব্রাঞ্চে push করলেই বিল্ড শুরু হবে
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # রিলিজে APK সংযুক্ত করার জন্য
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate project root (settings.gradle.kts)
+        id: root
+        run: |
+          f=$(find . -maxdepth 3 -name settings.gradle.kts -not -path '*/node_modules/*' | head -n1)
+          if [ -z "$f" ]; then echo "settings.gradle.kts not found"; exit 1; fi
+          dir=$(dirname "$f")
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "Project root: $dir"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # রানারে Android SDK আগে থেকেই আছে; setup-android অ্যাকশন নতুন ইমেজে ব্যর্থ হয়, তাই সরাসরি sdkmanager
+      - name: Prepare Android SDK
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SM=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n1)
+          [ -n "$SM" ] || SM=$(command -v sdkmanager)
+          yes | "$SM" --sdk_root="$SDK" --licenses > /dev/null || true
+          "$SM" --sdk_root="$SDK" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+
+      # Gradle wrapper রিপোজিটরিতে না থাকলে সরাসরি Gradle 8.9 ব্যবহার হবে
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        working-directory: ${{ steps.root.outputs.dir }}
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew --no-daemon --stacktrace assembleDebug
+          else
+            gradle --no-daemon --stacktrace assembleDebug
+          fi
+
+      - name: Rename APK
+        id: apk
+        run: |
+          apk=$(find "${{ steps.root.outputs.dir }}" -path '*outputs/apk/debug/*.apk' | head -n1)
+          [ -n "$apk" ] || { echo "APK not found"; exit 1; }
+          mkdir -p dist
+          name="ClipForge-debug-${GITHUB_RUN_NUMBER}.apk"
+          cp "$apk" "dist/$name"
+          echo "path=dist/$name" >> "$GITHUB_OUTPUT"
+          ls -lh dist
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClipForge-debug-apk
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      # প্রতিটি main/master push-এ "latest" প্রি-রিলিজে APK ডাউনলোডযোগ্য থাকবে
+      - name: Publish latest pre-release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-build
+          name: Latest build (#${{ github.run_number }})
+          prerelease: true
+          files: dist/*.apk
+          body: "Auto-built from commit ${{ github.sha }}"
+
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.apk
